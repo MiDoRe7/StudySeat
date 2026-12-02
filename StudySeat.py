@@ -894,26 +894,44 @@ def sub_add_time(store: Store, new_free=False) -> None:    #충전 프롬프트 
         _add_days(store)
     else:
         _add_hours(store, new_free)
+        
+def calc_return_hours(store: Store, user: UserRecord) -> int:
+    if not user.has_seat or user.has_select_seat:
+        return 0
 
-def _add_hours(store: Store, new_free: bool = False) -> None:    #자유석 시간 추가
+    seat = store.seat_of(user.seat_no)
+    remaining_minutes = (seat.end - store.now) // timedelta(minutes=1)
+    return max(0, remaining_minutes // 120)
+    
+def _add_hours(store: Store, new_free: bool = False) -> None:
     me = store.me
+    return_hours = calc_return_hours(store, me)
+
     while True:
         print("이용 서비스: 자유석")
         print(f"잔여 시간: {me.remain}시간")
         word = _one_word(read_sub("추가할 시간을 입력하시오 : "))
+
         try:
             hours = parse_amount(word or "")
         except ElemSyntaxError:
             hours = None
+
         if hours is None or hours > CHARGE_MAX:
             print(f"error: 충전 시간 입력 범위: 0 < 충전 시간 < {CHARGE_MAX + 1}")
             continue
-        if me.remain + hours > REMAIN_MAX:
-            print(f"error: 최대 잔여 시간은 {REMAIN_MAX}시간 입니다.")
+
+        if me.remain + hours + return_hours > REMAIN_MAX:
+            message = f"error: 최대 잔여 시간은 {REMAIN_MAX}시간 입니다."
+            if return_hours > 0:
+                message += f" (퇴실 시 반환 가능 시간 {return_hours}시간 포함)"
+            print(message)
             continue
+
         me.remain += hours
         if new_free:
             me.seat = "F"
+
         store.save()
         print("시간 충전이 완료되었습니다.")
         print(f"잔여 시간: {me.remain}시간")
@@ -1181,21 +1199,52 @@ def cmd_change(store: Store, args: List[str]) -> None:
         return
     sub_select_seat(store, "change")
 
+def _pair_usages(
+    usages: List["UsageRecord"], phone: Phone
+) -> List[Tuple[SeatNo, datetime, Optional[datetime]]]:
+    records = [record for record in usages if record.phone == phone]
+    matched_out = set()
+    entries = []
 
+    for i, checkin in enumerate(records):
+        if checkin.action != USAGE_IN:
+            continue
+
+        checkout_time = None
+        for j in range(i + 1, len(records)):
+            candidate = records[j]
+            if (
+                j not in matched_out
+                and candidate.action == USAGE_OUT
+                and candidate.seat == checkin.seat
+            ):
+                checkout_time = candidate.timestamp
+                matched_out.add(j)
+                break
+
+        entries.append((checkin.seat, checkin.timestamp, checkout_time))
+
+    return entries
+    
 def cmd_log(store: Store, args: List[str]) -> None:
     if not _no_args(args):
         return
 
-    found = False
-    for record in store.logs:
-        if record.phone != store.me.phone:
-            continue
+    entries = _pair_usages(store.usages, store.me.phone)
+    if not entries:
+        print("이용 내역이 없습니다.")
+        return
 
-        found = True
-        print(f"사용 좌석: {record.seat_text} /"
-              f"사용 시작 일시: {fmt_datetime(record.start)} /"
-              f"사용 시간: {record.amount}")
+    for seat, checkin_time, checkout_time in entries:
+        if checkout_time is None:
+            checkout_text = "이용 중"
+        else:
+            checkout_text = fmt_datetime(checkout_time)
 
+        print(
+            f"사용 좌석: {seat.store()} / 입실 일시: {fmt_datetime(checkin_time)}"
+            f" / 퇴실 일시: {checkout_text}"
+        )
 
 def cmd_report(store: Store, args: List[str]) -> None:
     if not args:
