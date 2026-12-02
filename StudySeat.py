@@ -4,13 +4,23 @@ import sys
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 
 # ───────────────────────── 상수 ─────────────────────────
 USERS_FILE = "studyseat-users.txt"
 INFO_FILE = "studyseat-info.txt"
 LOG_FILE = "studyseat-log.txt"
+
+HISTORY_FILE = "studyseat-history.txt"
+FREE_SEAT_TOTAL = 60
+FREE_SEAT_FIRST = 40
+CHECKIN_GRACE_MINUTES = 10
+NO_SHOW_PENALTY_HOURS = 4
+MAX_INPUT_DT = datetime(9998, 12, 31, 23, 59)
+UNASSIGNED_SEAT = "F"
+LOG_PENDING, LOG_EXPIRED = False, True
+USAGE_IN, USAGE_OUT = "IN", "OUT"
 
 SEAT_TOTAL = 100
 CHARGE_MAX = 1000 # 1회 충전 시간 상한
@@ -217,11 +227,15 @@ class UserRecord:
     seat: str
     remain: int = 0
     warn: int = 0
+    no_show_count: int = 0
     penalty_end: Optional[datetime] = None
+    no_show_pending: bool = False
 
     @classmethod
     def from_line(cls, line: str) -> "UserRecord": # 파일의 한 행을 객체로 변환
-        ph, pw, seat, rem, warn, pen = split_fields(line, 6)
+        ph, pw, seat, rem, warn, count, pen, pending = split_fields(line, 8)
+        if not re.fullmatch(r"0|[1-9][0-9]*", count) or pending not in ("0", "1"):
+            raise ElemSyntaxError(line)
         if not Phone.is_stored_form(ph) or not Password.is_valid(pw):
             raise ElemSyntaxError(line)
         if seat not in ("F", "N"):
@@ -229,7 +243,7 @@ class UserRecord:
         rec = cls(Phone.parse(ph), pw, seat,
                   _load_int(rem, 5, 0, REMAIN_MAX),
                   _load_int(warn, 1, 0, WARN_LIMIT - 1),
-                  load_datetime(pen, allow_default=True))
+                  int(count), load_datetime(pen, allow_default=True), pending == "1")
         if not rec.is_valid_record:
             raise ElemSyntaxError(line)
         return rec
@@ -237,7 +251,8 @@ class UserRecord:
     def to_line(self) -> str: # 객체를 파일에 저장하기 위한 한 행으로 변환
         return "\t".join([self.phone.store(), self.password, self.seat,
                           f"{self.remain:05d}", str(self.warn),
-                          fmt_datetime(self.penalty_end)])
+                          str(self.no_show_count), fmt_datetime(self.penalty_end),
+                          str(int(self.no_show_pending))])
 
     @property
     def has_seat(self) -> bool: # 좌석 배정중인지 여부
@@ -260,7 +275,7 @@ class UserRecord:
         if self.seat == "N":
             return self.remain == 0
         if self.seat == "F":
-            return self.remain >= 1
+            return self.remain >= 0
         if self.has_select_seat:
             return self.remain == 0
         return True
@@ -308,21 +323,65 @@ class SeatRecord:
 @dataclass
 class LogRecord:
     phone: Phone
-    seat: SeatNo 
+    seat: Union[SeatNo, str]
     start: datetime
-    amount: int      # 지정석: 일, 자유석: 시간
+    amount: int
+    expired: bool
+
+    @property
+    def is_unassigned(self):
+        return self.seat == UNASSIGNED_SEAT
+
+    @property
+    def is_select(self):
+        return not self.is_unassigned and self.seat.is_select
+
+    @property
+    def is_valid_record(self):
+        return self.expired or not self.is_select
+
+    @property
+    def end(self):
+        duration = timedelta(days=self.amount) if self.is_select else timedelta(hours=self.amount)
+        return self.start + duration
+
+    @property
+    def seat_text(self):
+        return UNASSIGNED_SEAT if self.is_unassigned else self.seat.store()
 
     @classmethod
-    def from_line(cls, line: str) -> "LogRecord":
-        ph, seat, start, amt = split_fields(line, 4)
-        if not Phone.is_stored_form(ph):
+    def from_line(cls, line):
+        ph, seat, start, amt, expired = split_fields(line, 5)
+        if not Phone.is_stored_form(ph) or expired not in ("0", "1"):
             raise ElemSyntaxError(line)
-        return cls(Phone.parse(ph), SeatNo.from_store(seat),
-                   load_datetime(start), _load_int(amt, 5, 1, LOG_AMOUNT_MAX))
+        record = cls(Phone.parse(ph), seat if seat == UNASSIGNED_SEAT else SeatNo.from_store(seat),
+                     load_datetime(start), _load_int(amt, 5, 1, LOG_AMOUNT_MAX), expired == "1")
+        if not record.is_valid_record:
+            raise ElemSyntaxError(line)
+        return record
 
-    def to_line(self) -> str:
-        return "\t".join([self.phone.store(), self.seat.store(),
-                          fmt_datetime(self.start), f"{self.amount:05d}"])
+    def to_line(self):
+        return "\t".join([self.phone.store(), self.seat_text, fmt_datetime(self.start),
+                          f"{self.amount:05d}", str(int(self.expired))])
+
+
+@dataclass
+class UsageRecord:
+    phone: Phone
+    seat: SeatNo
+    action: str
+    timestamp: datetime
+
+    @classmethod
+    def from_line(cls, line):
+        ph, seat, action, timestamp = split_fields(line, 4)
+        seat_no = SeatNo.from_store(seat)
+        if not Phone.is_stored_form(ph) or seat_no.is_select or action not in (USAGE_IN, USAGE_OUT):
+            raise ElemSyntaxError(line)
+        return cls(Phone.parse(ph), seat_no, action, load_datetime(timestamp))
+
+    def to_line(self):
+        return "\t".join([self.phone.store(), self.seat.store(), self.action, fmt_datetime(self.timestamp)])
 
 
 # ───────────────────────── 공용 상태 ─────────────────────────
@@ -339,6 +398,7 @@ class Store:
     users: List[UserRecord]
     seats: List[SeatRecord]             # 인덱스 = 좌석 번호(0~99)
     logs: List[LogRecord]
+    usages: List[UsageRecord]
     last_dt: Optional[datetime]         # 최종 기록 일시, None = 기록 없음
     now: Optional[datetime] = None      # 현재 일시(일시 입력 프롬프트에서 설정)
     me: Optional[UserRecord] = None     # 로그인 회원(로그인 프롬프트에서 설정)
@@ -349,23 +409,29 @@ class Store:
     def seat_of(self, seat: SeatNo) -> SeatRecord: # 좌석 번호로 좌석 레코드 찾기
         return self.seats[seat.num]
 
-    def checkout(self, user: UserRecord) -> None: # 퇴실 처리(5.2.3, 5.3.3), 만료 처리와 강제 퇴실 공용
+    def checkout(self, user: UserRecord, timestamp: datetime) -> None: # 퇴실 처리(5.2.3, 5.3.3), 만료 처리와 강제 퇴실 공용
+        if user.has_free_ticket:
+            self.add_usage(user.phone, user.seat_no, USAGE_OUT, timestamp)
         self.seat_of(user.seat_no).clear()
         user.seat = "F" if user.has_free_ticket and user.remain >= 1 else "N"
 
     def expire(self) -> None: # 현재 일시 기준으로 이용 기간이 끝난 좌석을 모두 퇴실 처리
         for s in self.seats:
             if not s.is_empty and s.end <= self.now:
-                self.checkout(self.find_user(s.phone))
+                self.checkout(self.find_user(s.phone), s.end)
 
-    def add_log(self, seat: SeatNo, amount: int) -> None: # 로그인 회원의 예약 이력 추가(시작 일시 = 현재 일시)
-        self.logs.append(LogRecord(self.me.phone, seat, self.now, amount))
+    def add_log(self, seat: Union[SeatNo, str], start: datetime, amount: int, expired: bool):
+        self.logs.append(LogRecord(self.me.phone, seat, start, amount, expired))
+
+    def add_usage(self, phone: Phone, seat: SeatNo, action: str, timestamp: datetime):
+        self.usages.append(UsageRecord(phone, seat, action, timestamp))
 
     def save(self) -> None: # 세 파일 저장 후 5.6.2 재검사, 데이터를 수정한 작업의 마지막에 한 번 호출
         write_lines(data_path(USERS_FILE), [u.to_line() for u in self.users])
         write_lines(data_path(INFO_FILE),
                     [fmt_datetime(self.last_dt)] + [s.to_line() for s in self.seats])
         write_lines(data_path(LOG_FILE), [l.to_line() for l in self.logs])
+        write_lines(data_path(HISTORY_FILE), [u.to_line() for u in self.usages])
         check_after_write(self)
 
 
@@ -376,7 +442,7 @@ def check_startup() -> Store:
         sys.exit()
 
     # 2. 파일 존재 및 권한 확인
-    files = [USERS_FILE, INFO_FILE, LOG_FILE]
+    files = [USERS_FILE, INFO_FILE, LOG_FILE, HISTORY_FILE]
     for file in files:
         path = data_path(file)
         if not os.path.isfile(path): # 파일이 없는 경우
@@ -393,7 +459,7 @@ def check_startup() -> Store:
                 sys.exit()
 
     # 3. 파일별 검사
-    users, last_dt, seats, logs = check_each_file()
+    users, last_dt, seats, logs, usages = check_each_file()
 
     # 4. 좌석 현황 파일이 빈 파일인 경우 초기화
     if not seats: 
@@ -401,14 +467,14 @@ def check_startup() -> Store:
         write_lines(data_path(INFO_FILE), [fmt_datetime(None)] + [rec.to_line() for rec in seats])
         print("빈 좌석 현황 파일을 초기화했습니다")
         
-    store = Store(users, seats, logs, last_dt)
+    store = Store(users, seats, logs, usages, last_dt)
     
     # 5. 파일 간 검사
     check_cross_files(store)
     return store
 
-def check_each_file() -> Tuple[List[UserRecord], Optional[datetime], List[SeatRecord], List[LogRecord]]:
-    files = [USERS_FILE, INFO_FILE, LOG_FILE]
+def check_each_file() -> Tuple[List[UserRecord], Optional[datetime], List[SeatRecord], List[LogRecord], List[UsageRecord]]:
+    files = [USERS_FILE, INFO_FILE, LOG_FILE, HISTORY_FILE]
     has_error = False
     for file in files:
         path = data_path(file)
@@ -428,15 +494,19 @@ def check_each_file() -> Tuple[List[UserRecord], Optional[datetime], List[SeatRe
             last_dt, seats = check_info_file(lines)
             if last_dt is None and seats is None:
                 has_error = True
-        else:
+        elif file == LOG_FILE:
             logs = check_log_file(lines)
             if logs is None:
+                has_error = True
+        else:
+            usages = check_usage_file(lines)
+            if usages is None:
                 has_error = True
 
     if has_error:
         sys.exit()
 
-    return users, last_dt, seats, logs
+    return users, last_dt, seats, logs, usages
 
 def check_users_file(lines:List[str]) -> Optional[List[UserRecord]]:
     user_records = []
@@ -511,13 +581,32 @@ def check_info_file(lines:List[str]) -> Tuple[Optional[datetime], Optional[List[
     return last_dt, seat_records
 
 def check_log_file(lines:List[str]) -> Optional[List[LogRecord]]:
+    by_phone = {}
+    by_seat = {}
     log_records = []
     bad = set()
     for i, line in enumerate(lines):
         try:
-            log_records.append(LogRecord.from_line(line))
+            record = LogRecord.from_line(line)
+            log_records.append(record)
+            if not record.expired:
+                by_phone.setdefault(record.phone, []).append(i)
+                if not record.is_unassigned:
+                    by_seat.setdefault(record.seat, []).append((record.start, i, record))
         except(ElemSyntaxError):
             bad.add(i)
+
+    for indices in by_phone.values():
+        if len(indices) > 1:
+            bad.update(indices)
+    for group in by_seat.values():
+        latest = None
+        for start, index, record in sorted(group):
+            if latest and start - latest.start < timedelta(hours=latest.amount):
+                bad.update((latest_index, index))
+                if start - latest.start <= timedelta(hours=latest.amount - record.amount):
+                    continue
+            latest, latest_index = record, index
 
     if len(bad) != 0:
         print('error: 데이터 파일에 규칙에 맞지 않는 행이 있습니다: [%s]' % LOG_FILE)
@@ -526,6 +615,55 @@ def check_log_file(lines:List[str]) -> Optional[List[LogRecord]]:
         return None
 
     return log_records
+
+def check_usage_file(lines):
+    records = []
+    bad = []
+    for line in lines:
+        try:
+            records.append(UsageRecord.from_line(line))
+        except ElemSyntaxError:
+            bad.append(line)
+    if bad:
+        print(f"error: 데이터 파일에 규칙에 맞지 않는 행이 있습니다: [{HISTORY_FILE}]")
+        print(*bad, sep="\n")
+        return None
+    return records
+
+
+def capacity_all_ok(store, base):
+    events = {}
+    def add_interval(start, end):
+        if end > base:
+            start = max(start, base)
+            events[start] = events.get(start, 0) + 1
+            events[end] = events.get(end, 0) - 1
+
+    for seat in store.seats:
+        if not seat.seat.is_select and not seat.is_empty:
+            add_interval(base, seat.end)
+    for log in store.logs:
+        if not log.expired:
+            add_interval(log.start, log.end)
+    occupied = 0
+    for instant in sorted(events):
+        occupied += events[instant]
+        if occupied > FREE_SEAT_TOTAL:
+            return False
+    return True
+
+
+def is_floating(store, seat_rec):
+    base = store.now or store.last_dt
+    for log in store.logs:
+        if (log.phone == seat_rec.phone and log.is_unassigned and log.expired
+                and log.start <= base and seat_rec.end - log.start == timedelta(hours=log.amount)):
+            if any(u.phone == log.phone and u.action == USAGE_IN
+                   and timedelta(0) <= u.timestamp - log.start < timedelta(minutes=CHECKIN_GRACE_MINUTES)
+                   for u in store.usages):
+                return True
+    return False
+
 
 def check_cross_files(store: Store) -> bool:
     error = 0
@@ -551,23 +689,45 @@ def check_cross_files(store: Store) -> bool:
                 if user_rec is not None:
                     print("[%s] %d행: %s" % (USERS_FILE, store.users.index(user_rec) + 1, user_rec.to_line()))
 
-    # 예약 이력의 시점
     last_dt = store.last_dt
-    if last_dt is None and len(store.logs) != 0:    # 최종 기록 일시가 기본값인데 예약 이력 파일에 레코드가 하나 이상 존재하는 경우
+    pending = set()
+    def report(*rows):
+        nonlocal error
         error += 1
         print("error: 데이터 파일 간 내용이 일치하지 않습니다. 프로그램을 종료합니다.")
-        print("[%s] %d행: %s" % (INFO_FILE, 1, fmt_datetime(last_dt)))
-        for i, log_rec in enumerate(store.logs):
-            print("[%s] %d행: %s" % (LOG_FILE, i + 1, log_rec.to_line()))
+        for filename, number, line in rows:
+            print(f"[{filename}] {number}행: {line}")
 
-    elif last_dt is not None:
-        bad_logs = {idx + 1:log_rec for idx, log_rec in enumerate(store.logs) if log_rec.start > last_dt}
-        if len(bad_logs) > 0:
-            error += 1
-            print("error: 데이터 파일 간 내용이 일치하지 않습니다. 프로그램을 종료합니다.")
-            print("[%s] %d행: %s" % (INFO_FILE, 1, fmt_datetime(last_dt)))
-            for idx in bad_logs:
-                print("[%s] %d행: %s" % (LOG_FILE, idx, bad_logs[idx].to_line()))
+    clock_row = (INFO_FILE, 1, fmt_datetime(last_dt))
+    for i, log in enumerate(store.logs, 1):
+        row = (LOG_FILE, i, log.to_line())
+        if last_dt is None or (log.expired and log.start > last_dt):
+            report(clock_row, row)
+        if log.expired:
+            continue
+        if last_dt and last_dt - log.start >= timedelta(minutes=CHECKIN_GRACE_MINUTES):
+            report(clock_row, row)
+        pending.add(log.phone)
+        member = store.find_user(log.phone)
+        if member is None:
+            report(row)
+        elif member.seat != UNASSIGNED_SEAT:
+            report(row, (USERS_FILE, store.users.index(member) + 1, member.to_line()))
+        if last_dt and not log.is_unassigned:
+            seat = store.seat_of(log.seat)
+            if not seat.is_empty and seat.end > log.start and not is_floating(store, seat):
+                report(row, (INFO_FILE, seat.seat.num + 2, seat.to_line()))
+
+    for i, member in enumerate(store.users, 1):
+        if member.seat == UNASSIGNED_SEAT and member.remain == 0 and member.phone not in pending:
+            report((USERS_FILE, i, member.to_line()))
+    if last_dt and not capacity_all_ok(store, last_dt):
+        report(clock_row, *((LOG_FILE, i, log.to_line()) for i, log in enumerate(store.logs, 1)
+                            if not log.expired), *((INFO_FILE, s.seat.num + 2, s.to_line())
+                            for s in store.seats if not s.seat.is_select and not s.is_empty))
+    for i, usage in enumerate(store.usages, 1):
+        if last_dt is None or usage.timestamp > last_dt:
+            report(clock_row, (HISTORY_FILE, i, usage.to_line()))
 
     if error > 0:
         sys.exit()
@@ -577,10 +737,10 @@ def check_cross_files(store: Store) -> bool:
 # store는 save()와의 호출 규약상 받기만 하고, 검사는 디스크에서 다시 읽은 내용으로 함
 def check_after_write(store: Store) -> None:
     # 3. 파일별 검사 (디스크에 저장된 내용을 다시 읽음)
-    users, last_dt, seats, logs = check_each_file()
+    users, last_dt, seats, logs, usages = check_each_file()
 
     # 5. 파일 간 검사 (다시 읽은 내용 기준)
-    check_cross_files(Store(users, seats, logs, last_dt))
+    check_cross_files(Store(users, seats, logs, usages, last_dt))
 
 
 
@@ -775,7 +935,7 @@ def _add_days(store: Store):    #지정석 시간 연장
             print(f"error: 지정석 이용 종료 일시는 현재 일시({fmt_datetime(store.now)})로부터 {SELECT_LIMIT_DAYS}일을 초과할 수 없습니다")
             continue
         rec.end = rec.end + timedelta(days=days)
-        store.add_log(me.seat_no, days)
+        store.add_log(me.seat_no, store.now, days, LOG_EXPIRED)
         store.save()
         print("기간 연장이 완료되었습니다.")
         print(f"지정석 이용 종료 일시: {fmt_datetime(rec.end)}")
@@ -819,7 +979,7 @@ def sub_select_seat(store: Store, mode: str) -> None:    #지정석 좌석 선�
             target.phone = me.phone
             target.end = store.now + timedelta(days=1)
             me.seat = seat.store()
-            store.add_log(seat, 1)
+            store.add_log(seat, store.now, 1, LOG_EXPIRED)
             store.save()
             print(f"지정석 {seat.store()}의 사용 신청이 완료되었습니다.")
             sub_add_time(store)
@@ -829,7 +989,7 @@ def sub_select_seat(store: Store, mode: str) -> None:    #지정석 좌석 선�
             old.clear()
             me.seat = seat.store()
             days = math.ceil((target.end - store.now) / timedelta(days=1))
-            store.add_log(seat, days)
+            store.add_log(seat, store.now, days, LOG_EXPIRED)
             store.save()
             print(f"지정석이 {seat.store()}(으)로 변경되었습니다.")
             print(f"지정석 이용 종료 일시: {fmt_datetime(target.end)}")
@@ -866,7 +1026,8 @@ def sub_reserve_free(store: Store) -> None:    #부 프롬프트 4 : 자유석 �
         target.end = store.now + timedelta(hours=hours)
         me.seat = seat.store()
         me.remain -= hours
-        store.add_log(seat, hours)
+        store.add_log(seat, store.now, hours, LOG_EXPIRED)
+        store.add_usage(me.phone, seat, USAGE_IN, store.now)
         store.save()
         print(f"{seat.store()}좌석의 예약이 완료되었습니다.")
         print(f"잔여 시간: {me.remain}시간")
@@ -1031,7 +1192,7 @@ def cmd_log(store: Store, args: List[str]) -> None:
             continue
 
         found = True
-        print(f"사용 좌석: {record.seat.store()} /"
+        print(f"사용 좌석: {record.seat_text} /"
               f"사용 시작 일시: {fmt_datetime(record.start)} /"
               f"사용 시간: {record.amount}")
 
@@ -1072,7 +1233,7 @@ def cmd_report(store: Store, args: List[str]) -> None:
 
         target.warn = 0
         target.penalty_end = penalty_end
-        store.checkout(target)
+        store.checkout(target, store.now)
     else:
         target.warn += 1
 
