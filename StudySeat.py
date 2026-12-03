@@ -45,12 +45,12 @@ COMMANDS = {
     "change": ["change"],
     "log": ["log", "l"],
     "report": ["report"],
+    "checkin": ["checkin"],
     "quit": ["quit", "q"],
 }
 CMD_LOOKUP = {w: std for std, ws in COMMANDS.items() for w in ws} # 명령어군에 있는 단어를 표준 명령어로 변환해주는 Dictionary
 LOGIN_GROUPS = ("login", "signup", "help", "quit")
-MAIN_GROUPS = ("help", "charge", "reserve", "change", "log", "report", "quit")
-
+MAIN_GROUPS = ("help", "charge", "reserve", "change", "log", "report", "checkin", "quit")
 
 # ───────────────────────── 사용자 정의 예외 ────ㅡ──────────────
 class ElemSyntaxError(Exception):
@@ -857,6 +857,12 @@ def prompt_login(store: Store) -> None:
             continue
         store.me = user
         print(f"login: {user.phone.store()}로 로그인 되었습니다.")
+
+        #이용 좌석 출력
+        if user.has_seat and not user.has_select_seat:
+            print(f"이용 중인 좌석: {user.seat}")
+            print(f"이용 종료 일시: {fmt_datetime(store.seat_of(user.seat_no).end)}")
+            
         return
 
 
@@ -1109,6 +1115,12 @@ HELP_TEXT = {
         "summary": "불량 이용자에 대한 민원을 신청하는 명령어",
         "action": "다른 회원이 이용 중인 좌석에 대한 민원을 신청합니다.",
     },
+    "checkin": {
+        "args": "없음",
+        "menu": "입실하여 자유석 이용을 시작함",
+        "summary": "자유석에 입실하는 명령어",
+        "action": "예약으로 입실하거나 예약 없이 입실하여 자유석 이용을 시작합니다.",
+    },
     "quit": {
         "args": "없음",
         "menu": "프로그램을 종료함. 부 프롬프트에서는 주 프롬프트로 돌아감",
@@ -1292,6 +1304,146 @@ def cmd_report(store: Store, args: List[str]) -> None:
           "해당 회원에게 경고가 부여되었습니다.")
     print()
 
+#============입실 명령어군=================
+def cmd_checkin(store: Store, args: List[str]) -> None:
+    if not _no_args(args):
+        return
+    me = store.me
+    if me.has_select_seat:
+        print("error: 지정석 이용자는 이 명령어로 입실할 수 없습니다.")
+        return
+    if me.has_seat:
+        print("error: 이미 자유석을 이용 중입니다.")
+        return
+    if me.has_no_ticket:
+        print("error: 자유석 서비스를 이용 중이 아닙니다.")
+        return
+    if me.in_penalty(store.now):
+        print("error: 페널티가 적용 중이므로 입실할 수 없습니다.")
+        print(f"페널티 종료 일시: {fmt_datetime(me.penalty_end)}")
+        return
+    pending = pending_of(store, me.phone)
+    if pending is None:
+        print("예약 내역이 없습니다.")
+    else:
+        kind = "좌석 미지정 예약" if pending.is_unassigned else f"좌석 지정 예약 {pending.seat_text}"
+        end = pending.end
+        end_text = f"{end.hour:02d}:{end.minute:02d}" if end.date() == pending.start.date() else fmt_datetime(end)
+        print("예약 내역")
+        print(f"{kind} | {fmt_datetime(pending.start)} ~ {end_text}")
+    sub_checkin_mode(store, pending)
+
+
+def sub_checkin_mode(store: Store, pending: Optional[LogRecord]) -> None:
+    grace = timedelta(minutes=CHECKIN_GRACE_MINUTES)
+    while True:
+        word = _one_word(read_sub("입실 방식을 선택하시오(예약으로 입실하는 경우 R, 예약 없이 입실하기 W): "))
+        if word not in ("R", "r", "W", "w"):
+            print("error: R, r, W, w 중 하나를 입력하시오.")
+            continue
+        if word in ("R", "r"):
+            if pending is None or not pending.start <= store.now < pending.start + grace:
+                print("error: 현재 입실 가능한 예약이 없습니다.")
+                continue
+            sub_checkin_reserved(store, pending)
+            return
+        if pending is not None:
+            print("error: 예약이 존재하므로 예약 없이 입실하기가 불가능합니다")
+            continue
+        sub_checkin_walkin(store)
+        return
+
+
+def sub_checkin_reserved(store: Store, reservation: LogRecord) -> None:
+    me = store.me
+    kind = "좌석 미지정 예약" if reservation.is_unassigned else f"좌석 지정 예약 {reservation.seat_text}"
+    end = reservation.end
+    end_text = f"{end.hour:02d}:{end.minute:02d}" if end.date() == reservation.start.date() else fmt_datetime(end)
+    print("입실 가능한 예약")
+    print(f"{kind} | {fmt_datetime(reservation.start)} ~ {end_text}")
+    if reservation.is_unassigned:
+        candidates = candidate_seats(store)
+        nums = {c.num for c in candidates}
+        print("자유석 이용 현황 (좌상단부터 F40~F99)")
+        for row in range(FREE_SEAT_FIRST, SEAT_TOTAL, 10):
+            print("".join("O" if i in nums else "X" for i in range(row, row + 10)))
+        print("(O: 이용 가능 좌석 / X: 이용 불가 좌석)")
+        while True:
+            word = _one_word(read_sub("이용하실 좌석을 입력하시오(F40~F99): "))
+            try:
+                seat = SeatNo.parse(word or "")
+            except (ElemSyntaxError, ElemSemanticError):
+                seat = None
+            if seat is None or seat not in candidates:
+                print("error: 이용 가능한 자유석 번호를 입력하시오.")
+                continue
+            break
+    else:
+        seat = reservation.seat
+    target = store.seat_of(seat)
+    if not target.is_empty:
+        dest = move_target(store)
+        mover, mover_end = store.find_user(target.phone), target.end
+        target.clear()
+        store.add_usage(mover.phone, seat, USAGE_OUT, store.now)
+        dest_rec = store.seat_of(dest)
+        dest_rec.phone, dest_rec.end = mover.phone, mover_end
+        mover.seat = dest.store()
+        store.add_usage(mover.phone, dest, USAGE_IN, store.now)
+    target.phone, target.end = me.phone, reservation.end
+    me.seat = seat.store()
+    reservation.expired = LOG_EXPIRED
+    store.add_usage(me.phone, seat, USAGE_IN, store.now)
+    store.save()
+    print("입실이 완료되었습니다.")
+
+
+def sub_checkin_walkin(store: Store) -> None:
+    me = store.me
+    candidates = candidate_seats(store)
+    nums = {c.num for c in candidates}
+    print("자유석 이용 현황 (좌상단부터 F40~F99)")
+    for row in range(FREE_SEAT_FIRST, SEAT_TOTAL, 10):
+        print("".join("O" if i in nums else "X" for i in range(row, row + 10)))
+    print("(O: 이용 가능 좌석 / X: 이용 불가 좌석)")
+    while True:
+        word = _one_word(read_sub("이용하실 좌석을 입력하시오(F40~F99): "))
+        try:
+            seat = SeatNo.parse(word or "")
+        except (ElemSyntaxError, ElemSemanticError):
+            seat = None
+        if seat is None or seat not in candidates:
+            print("error: 이용 가능한 자유석 번호를 입력하시오.")
+            continue
+        break
+    while True:
+        word = _one_word(read_sub("이용 시간을 입력하시오(시간): "))
+        try:
+            hours = parse_amount(word or "")
+        except ElemSyntaxError:
+            hours = None
+        if hours is None or hours > FREE_RESERVE_MAX:
+            print(f"error: 이용 시간은 1 이상 {FREE_RESERVE_MAX} 이하의 정수로 입력하시오.")
+            continue
+        if hours > me.remain:
+            print(f"error: 입력한 이용 시간이 잔여 시간({me.remain}시간)을 초과합니다.")
+            continue
+        break
+    end = store.now + timedelta(hours=hours)
+    if not seat_ok_walkin(store, seat, end):
+        print("error: 선택한 자유석은 요청한 시간 동안 이용할 수 없습니다.")
+        return
+    if not capacity_ok(store, store.now, end):
+        print("error: 입력하신 시간대에 이용할 수 있는 자유석이 없습니다.")
+        return
+    target = store.seat_of(seat)
+    me.remain -= hours
+    target.phone, target.end = me.phone, end
+    me.seat = seat.store()
+    store.add_usage(me.phone, seat, USAGE_IN, store.now)
+    store.save()
+    print("입실이 완료되었습니다.")
+    
 
 def cmd_quit(store: Store, args: List[str]) -> None:
     if args:
@@ -1310,6 +1462,7 @@ MAIN_HANDLERS = {
     "change": cmd_change,
     "log": cmd_log,
     "report": cmd_report,
+    "checkin": cmd_checkin,
     "quit": cmd_quit,
 }
 
