@@ -46,11 +46,12 @@ COMMANDS = {
     "log": ["log", "l"],
     "report": ["report"],
     "checkin": ["checkin"],
+    "checkout": ["checkout"],
     "quit": ["quit", "q"],
 }
 CMD_LOOKUP = {w: std for std, ws in COMMANDS.items() for w in ws} # 명령어군에 있는 단어를 표준 명령어로 변환해주는 Dictionary
 LOGIN_GROUPS = ("login", "signup", "help", "quit")
-MAIN_GROUPS = ("help", "charge", "reserve", "change", "log", "report", "checkin", "quit")
+MAIN_GROUPS = ("help", "charge", "reserve", "change", "log", "report", "checkin", "checkout", "quit")
 
 # ───────────────────────── 사용자 정의 예외 ────ㅡ──────────────
 class ElemSyntaxError(Exception):
@@ -743,6 +744,22 @@ def check_after_write(store: Store) -> None:
     check_cross_files(Store(users, seats, logs, usages, last_dt))
 
 
+def check_noshow(store: Store) -> None:
+    grace = timedelta(minutes=CHECKIN_GRACE_MINUTES)
+    for log in store.logs:
+        if log.expired:
+            continue
+        if log.start + grace > store.now:
+            continue
+        log.expired = LOG_EXPIRED
+        user = store.find_user(log.phone)
+        if user is not None:
+            user.no_show_count += 1
+            user.no_show_pending = True
+            if user.seat == "F" and user.remain == 0:
+                user.seat = "N"
+
+
 
 # ───────────────────────── 입력 공용 ─────────────────────────
 # 모든 부 프롬프트는 input() 대신 이 함수를 사용, quit 명령어군만 입력되면 QuitSignal 발생
@@ -1121,6 +1138,12 @@ HELP_TEXT = {
         "summary": "자유석에 입실하는 명령어",
         "action": "예약으로 입실하거나 예약 없이 입실하여 자유석 이용을 시작합니다.",
     },
+    "checkout": {
+        "args": "없음",
+        "menu": "이용 중인 자유석에서 퇴실함",
+        "summary": "자유석에서 퇴실하는 명령어",
+        "action": "이용 중인 자유석에서 퇴실합니다.",
+    },
     "quit": {
         "args": "없음",
         "menu": "프로그램을 종료함. 부 프롬프트에서는 주 프롬프트로 돌아감",
@@ -1445,6 +1468,48 @@ def sub_checkin_walkin(store: Store) -> None:
     print("입실이 완료되었습니다.")
     
 
+#============퇴실 명령어군=================
+def cmd_checkout(store: Store, args: List[str]) -> None:
+    if not _no_args(args):
+        return
+    if store.me.has_select_seat:
+        print("error: 지정석은 중도 퇴실할 수 없습니다.")
+        return
+    if not store.me.has_seat:
+        print("error: 이용 중인 자유석이 없습니다.")
+        return
+
+    return_hours = calc_return_hours(store, store.me)
+    seat_rec = store.seat_of(store.me.seat_no)
+    print(f"이용 좌석: {store.me.seat}")
+    print(f"이용 종료 일시: {fmt_datetime(seat_rec.end)}")
+    print(f"반환 시간: {return_hours}시간")
+    print(f"퇴실 후 잔여 시간: {store.me.remain + return_hours}시간")
+    sub_checkout_confirm(store, return_hours)
+
+
+def sub_checkout_confirm(store: Store, return_hours: int) -> None:
+    while True:
+        try:
+            raw = read_sub("퇴실하시겠습니까?(Y/N): ")
+        except QuitSignal:
+            return
+        word = None if ("\r" in raw or "\n" in raw) else _one_word(raw)
+        if word not in ("Y", "y", "N", "n"):
+            print("error: Y 또는 N을 입력하시오.")
+            continue
+        if word in ("N", "n"):
+            print("퇴실을 취소했습니다.")
+            return
+        seat_str = store.me.seat
+        store.me.remain += return_hours
+        store.checkout(store.me, store.now)
+        store.save()
+        print(f"{seat_str}좌석의 퇴실이 완료되었습니다.")
+        print(f"잔여 시간: {store.me.remain}시간")
+        return
+
+
 def cmd_quit(store: Store, args: List[str]) -> None:
     if args:
         print("error: 프로그램을 종료하려면 quit만을 입력하시오.")
@@ -1463,6 +1528,7 @@ MAIN_HANDLERS = {
     "log": cmd_log,
     "report": cmd_report,
     "checkin": cmd_checkin,
+    "checkout": cmd_checkout,
     "quit": cmd_quit,
 }
 
@@ -1482,13 +1548,25 @@ def prompt_main(store: Store) -> None:
 
 # ───────────────────────── 시작 지점 ─────────────────────────
 def main() -> None:
-    store = check_startup()         # 5.6.1의 1~5단계
-    prompt_datetime(store)          # 6단계
-    store.last_dt = store.now       # 7단계
-    store.expire()                  # 8단계
-    store.save()
-    prompt_login(store)
-    prompt_main(store)
+    store = check_startup()         # 1단계: 시작 시 무결성 검사
+    prompt_datetime(store)          # 2단계: 현재 일시 입력
+    check_noshow(store)             # 3단계: 미입실 예약 노쇼 판정
+    store.last_dt = store.now       # 4단계: 최종 기록 일시 갱신
+    store.expire()                  # 5단계: 이용 기간 만료 처리
+    store.save()                    # 6단계: 데이터 파일 일괄 저장 및 재검사
+    prompt_login(store)             # 7단계: 로그인 프롬프트 진입
+
+    # 8단계: 로그인 후 노쇼 페널티 안내
+    if store.me.no_show_pending:
+        penalty_hours = store.me.no_show_count * NO_SHOW_PENALTY_HOURS
+        store.me.penalty_end = store.now + timedelta(hours=penalty_hours)
+        store.me.no_show_pending = False
+        store.save()
+        print("warning: 이전 예약에서 노쇼가 확인되었습니다.")
+        print(f"누적 노쇼 횟수: {store.me.no_show_count}회")
+        print(f"페널티 종료 일시: {fmt_datetime(store.me.penalty_end)}")
+
+    prompt_main(store)              # 9단계: 주 프롬프트 진입
 
 
 if __name__ == "__main__":
