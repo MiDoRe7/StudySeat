@@ -11,8 +11,8 @@ from typing import List, Optional, Tuple, Union
 USERS_FILE = "studyseat-users.txt"
 INFO_FILE = "studyseat-info.txt"
 LOG_FILE = "studyseat-log.txt"
-
 HISTORY_FILE = "studyseat-history.txt"
+
 FREE_SEAT_TOTAL = 60
 FREE_SEAT_FIRST = 40
 CHECKIN_GRACE_MINUTES = 10
@@ -208,7 +208,6 @@ def load_last_dt(line: str) -> Optional[datetime]:
     return load_datetime(field, allow_default=True)
 
 
-# ───────────────────────── 레코드 ─────────────────────────ㅡㅡ
 # 데이터 파일의 한 행을 탭 기준으로 나누고 공통 규칙 검사
 def split_fields(line: str, n: int) -> List[str]:
     """5.1.2 / 5.1.3: 탭 1개 구분, 빈 필드·앞뒤 공백류 불가"""
@@ -220,6 +219,8 @@ def split_fields(line: str, n: int) -> List[str]:
             raise ElemSyntaxError(line)
     return fields
 
+
+# ───────────────────────── 레코드 ─────────────────────────ㅡㅡ
 # 회원 정보 파일의 회원 클래스
 @dataclass
 class UserRecord:
@@ -631,7 +632,42 @@ def check_usage_file(lines):
         return None
     return records
 
+def overlaps(
+    a_start: datetime,
+    a_end: datetime,
+    b_start: datetime,
+    b_end: datetime,
+) -> bool:
+    return a_start < b_end and b_start < a_end
 
+# 미입실 예약 레코드를 모두 모아 반환
+def pending_logs(store: Store) -> List[LogRecord]:
+    return [log for log in store.logs if log.expired == LOG_PENDING]
+
+# 특정 회원의 미입실 예약을 찾음
+def pending_of(store: Store, phone: Phone) -> Optional[LogRecord]:
+    for log in pending_logs(store):
+        if log.phone == phone:
+            return log
+    return None
+
+# 정원 점유 수 계산
+def occupancy(store: Store, t: datetime) -> int:
+    checked_in_seats = [seat_rec for seat_rec in store.seats 
+         if FREE_SEAT_FIRST <= seat_rec.seat.num < SEAT_TOTAL 
+         and not seat_rec.is_empty and seat_rec.end > t]
+    pending_reservations = [log_rec for log_rec in pending_logs(store) if log_rec.start <= t < log_rec.end]
+    return len(checked_in_seats) + len(pending_reservations)
+
+# 요청 구간[start, end) 안에서 정원 조건이 유지되는지 판정
+def capacity_ok(store, start, end) -> bool:
+    check_times = [start] + [log_rec.start for log_rec in pending_logs(store) if start < log_rec.start < end]
+    for t in check_times:
+        if occupancy(store, t) + 1 > FREE_SEAT_TOTAL:
+            return False
+    return True
+
+# 현재 데이터가 정원 조건을 만족하는지 판정(무결성검사에서 사용)
 def capacity_all_ok(store, base):
     events = {}
     def add_interval(start, end):
@@ -653,7 +689,7 @@ def capacity_all_ok(store, base):
             return False
     return True
 
-
+# 자유석 이용자가 좌석 미지정 예약 입실자인지 판정
 def is_floating(store, seat_rec):
     base = store.now or store.last_dt
     for log in store.logs:
@@ -664,6 +700,66 @@ def is_floating(store, seat_rec):
                    for u in store.usages):
                 return True
     return False
+
+# 좌석 지정 예약 요청이 좌석 조건(2차기획서 4.3.1)을 만족하는지
+def seat_ok_reserve(store:Store, seat:SeatNo, start, end) -> bool:
+    seat_rec = store.seat_of(seat)
+    # 요청 좌석이 현재 이용중인 경우
+    if not seat_rec.is_empty and seat_rec.end > start:
+        return False
+    # 요청 좌석에 대해 좌석지정예약의 예약구간과 겹치는 경우
+    for log_rec in pending_logs(store):
+        res_start, res_end = log_rec.start, log_rec.end
+        if log_rec.seat == seat and overlaps(start, end, res_start, res_end):
+            return False
+    return True
+
+# 예약 없이 입실하기 요청이 좌석 조건(2차 기획서 4.3.1)을 만족하는지 판정
+def seat_ok_walkin(store: Store, seat: SeatNo, end: datetime) -> bool:
+    seat_rec = store.seat_of(seat)
+    # 요청 좌석이 현재 이용중인 경우
+    if not seat_rec.is_empty:
+        return False
+    # 요청 좌석에 대해 좌석지정예약의 예약구간과 겹치는 경우
+    for log_rec in pending_logs(store):
+            res_start, res_end = log_rec.start, log_rec.end
+            if log_rec.seat == seat and overlaps(store.now, end, res_start, res_end):
+                return False
+    return True
+
+# 현재 이용가능한 좌석을 구함
+def candidate_seats(store: Store) -> List[SeatNo]:
+    reserved_seats = [
+        log_rec.seat
+        for log_rec in pending_logs(store)
+        if not log_rec.is_unassigned
+        and log_rec.start <= store.now < log_rec.end
+    ]
+
+    return [
+        seat_rec.seat
+        for seat_rec in store.seats[FREE_SEAT_FIRST:]
+        if seat_rec.is_empty and seat_rec.seat not in reserved_seats
+    ]
+
+# 좌석 지정 예약자가 예약한 좌석이 좌석 미지정 예약자에 의해 이용중일 때, 미지정 예약 입실자가 옮겨야하는 좌석을 반환
+def move_target(store: Store) -> SeatNo:
+    available_seats = candidate_seats(store)
+    pending_reservations = pending_logs(store)
+    INFINITE = datetime(9999, 12, 31, 23, 59)
+    time_per_seat = {}
+
+    for seat_no in available_seats:
+        reservation_starts = [
+            log_rec.start
+            for log_rec in pending_reservations
+            if log_rec.seat == seat_no and log_rec.start > store.now
+        ]
+        time_per_seat[seat_no] = min(reservation_starts, default=INFINITE)
+
+    return max(time_per_seat, key=lambda seat_no: (time_per_seat[seat_no], -seat_no.num))
+    
+
 
 
 def check_cross_files(store: Store) -> bool:
@@ -770,6 +866,19 @@ def read_sub(msg: str) -> str:
         raise QuitSignal()
     return s
 
+def _split_reserve_input(s: str) -> Optional[Tuple[str, str, str]]:
+    parts = re.split(r"(\s+)", s.strip())
+    if len(parts) != 7:
+        return None
+
+    seat, _, date, date_time_separator, time, _, hours = parts
+    if date_time_separator != " ":
+        return None
+
+    if not all(word.isprintable() for word in (seat, date, time, hours)):
+        return None
+
+    return seat, f"{date} {time}", hours    
 
 # ───────────────────────── 일시 입력 / 로그인 프롬프트 (담당: 로그인·일시) ─────────────────────────
 def _entry_text(s: str) -> str:
@@ -1038,43 +1147,82 @@ def sub_select_seat(store: Store, mode: str) -> None:    #지정석 좌석 선�
 
 def sub_reserve_free(store: Store) -> None:    #부 프롬프트 4 : 자유석 예약
     me = store.me
+    input_format = (
+        "좌석(F40~F99, 좌석 미지정 예약의 경우 F, f)과 "
+        "예약 시작 일시(YYYY-MM-DD HH:MM), "
+        f"이용 시간(1~{FREE_RESERVE_MAX})"
+    )
+    input_error = f"error: 하나의 {input_format}을 입력하시오"
+
     while True:
         print_seat_map(store, False)
         print(f"잔여 시간: {me.remain}시간")
-        tokens = tokenize(read_sub(f"이용하실 좌석(F40~F99)과 이용하실 시간(1~{FREE_RESERVE_MAX})을 입력하시오: "))
+        raw = read_sub(f"이용하실 {input_format}을 입력하시오: ")
+        tokens = _split_reserve_input(raw)
+        if tokens is None:
+            print(input_error)
+            continue
+
+        seat_word, datetime_text, hours_word = tokens
         try:
-            if len(tokens) != 2 or not all(t.isprintable() for t in tokens):
-                raise ElemSyntaxError
-            seat = SeatNo.parse(tokens[0])
-            hours = parse_amount(tokens[1])
+            seat = (
+                UNASSIGNED_SEAT
+                if seat_word in ("F", "f")
+                else SeatNo.parse(seat_word)
+            )
+            hours = parse_amount(hours_word)
         except (ElemSyntaxError, ElemSemanticError):
-            print(f"error: 하나의 좌석(F40~F99)과 이용시간(1~{FREE_RESERVE_MAX})을 입력하시오")
+            print(input_error)
             continue
-        if seat.is_select:
-            print("error: 자유석 좌석 번호를 입력하시오.(F40~F99)")
-            continue
-        target = store.seat_of(seat)
-        if not target.is_empty:
-            print("error: 이용이 불가능한 좌석입니다.")
-            continue
+
+        if isinstance(seat, SeatNo):
+            if seat.is_select:
+                print("error: 자유석 좌석 번호를 입력하시오.(F40~F99)")
+                continue
+            if not store.seat_of(seat).is_empty:
+                print("error: 이용이 불가능한 좌석입니다.")
+                continue
+
         if hours > me.remain:
             print("error: 잔여 시간이 부족합니다.")
             continue
         if hours > FREE_RESERVE_MAX:
             print(f"error: 최대 이용 시간은 {FREE_RESERVE_MAX}시간입니다.")
             continue
-        target.phone = me.phone
-        target.end = store.now + timedelta(hours=hours)
-        me.seat = seat.store()
-        me.remain -= hours
-        store.add_log(seat, store.now, hours, LOG_EXPIRED)
-        store.add_usage(me.phone, seat, USAGE_IN, store.now)
-        store.save()
-        print(f"{seat.store()}좌석의 예약이 완료되었습니다.")
-        print(f"잔여 시간: {me.remain}시간")
-        print(f"이용 종료 일시: {fmt_datetime(target.end)}")
-        return
 
+        try:
+            start = parse_datetime(datetime_text)
+        except (ElemSyntaxError, ElemSemanticError):
+            print("error: 예약 시작 일시를 YYYY-MM-DD HH:MM 형식으로 입력하시오.")
+            continue
+
+        if start <= store.now:
+            print(f"error: 현재 일시({fmt_datetime(store.now)})보다 미래의 일시를 입력하시오.")
+            continue
+        if start > MAX_INPUT_DT:
+            print(f"error: 입력가능한 날짜의 상한은 {fmt_datetime(MAX_INPUT_DT)}일 입니다.")
+            continue
+
+        end = start + timedelta(hours=hours)
+        if isinstance(seat, SeatNo) and not seat_ok_reserve(store, seat, start, end):
+            print("error: 선택한 좌석은 해당 시간대에 이용할 수 없습니다.")
+            continue
+        if not capacity_ok(store, start, end):
+            print("error: 해당 시간대에 확보할 수 있는 자유석이 없습니다.")
+            continue
+
+        store.add_log(seat, start, hours, LOG_PENDING)
+        me.remain -= hours
+        store.save()
+
+        if isinstance(seat, SeatNo):
+            print(f"{seat.store()}좌석의 예약이 완료되었습니다.")
+        else:
+            print(f"좌석 미지정 예약이 완료되었습니다.")
+
+        print(f"이용 일시: {fmt_datetime(start)} ~ {fmt_datetime(end)}")
+        return
+        
 # ───────────────────────── 주 프롬프트 명령어 ─────────────────────────
 # 공통 규약
 #   - 시그니처는 (store, args), args는 명령어 뒤의 인자(단어) 목록
@@ -1216,6 +1364,10 @@ def cmd_reserve(store: Store, args: List[str]) -> None:
         return
     if store.me.has_seat:
         print("error: 이미 좌석을 사용중입니다.")
+        return
+    reservation = pending_of(store, store.me.phone)
+    if reservation is not None:
+        print(f"error: 이미 미입실 예약이 있습니다. 예약 시작 일시: {fmt_datetime(reservation.start)}")
         return
     if store.me.seat != "F":
         print("error: 자유석 서비스를 이용 중이 아닙니다.")
