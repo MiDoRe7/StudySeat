@@ -1015,7 +1015,7 @@ def _one_word(s: str) -> Optional[str]:
 
 def print_seat_map(store: Store, select: bool) -> None:
     lo, hi = (0, 40) if select else (40, SEAT_TOTAL)
-    print("지정석 사용 현황 (좌상단부터 S00~S39)" if select
+    print("지정석 이용 현황 (좌상단부터 S00~S39)" if select
           else "자유석 이용 현황 (좌상단부터 F40~F99)")
     for row in range(lo, hi, 10):
         print("".join("O" if store.seats[i].is_empty else "X" for i in range(row, row + 10)))
