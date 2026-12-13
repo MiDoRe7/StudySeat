@@ -704,7 +704,7 @@ def is_floating(store, seat_rec):
 # 좌석 지정 예약 요청이 좌석 조건(2차기획서 4.3.1)을 만족하는지
 def seat_ok_reserve(store:Store, seat:SeatNo, start, end) -> bool:
     seat_rec = store.seat_of(seat)
-    # 요청 좌석이 현재 이용중인 경우
+    # 요청 좌석의 현재 이용이 예약 시작 일시 이후까지 이어지는 경우
     if not seat_rec.is_empty and seat_rec.end > start:
         return False
     # 요청 좌석에 대해 좌석지정예약의 예약구간과 겹치는 경우
@@ -729,6 +729,7 @@ def seat_ok_walkin(store: Store, seat: SeatNo, end: datetime) -> bool:
 
 # 현재 이용가능한 좌석을 구함
 def candidate_seats(store: Store) -> List[SeatNo]:
+    # 현재시간과 겹치는 미입실 좌석 지정 예약
     reserved_seats = [
         log_rec.seat
         for log_rec in pending_logs(store)
@@ -903,7 +904,7 @@ def prompt_datetime(store: Store) -> None:
             print("error: 실제 존재하는 일시를 입력하시오.")
             continue
         if candidate > datetime(9998, 12, 31, 23, 59):
-            print("error: 입력가능한 날짜의 상한은 9998-12-31일 입니다.")
+            print(f"error: 입력가능한 날짜의 상한은 {fmt_datetime(MAX_INPUT_DT)} 입니다.")
             continue
         if store.last_dt is not None and candidate <= store.last_dt:
             print(f"error: 최종 기록 일시({fmt_datetime(store.last_dt)})보다 늦은 일시를 입력하시오.")
@@ -1150,9 +1151,13 @@ def sub_reserve_free(store: Store) -> None:    #부 프롬프트 4 : 자유석 �
     input_format = (
         "좌석(F40~F99, 좌석 미지정 예약의 경우 F, f)과 "
         "예약 시작 일시(YYYY-MM-DD HH:MM), "
-        f"이용 시간(1~{FREE_RESERVE_MAX})"
+        f"이용하실 시간(1~{FREE_RESERVE_MAX})"
     )
-    input_error = f"error: 하나의 {input_format}을 입력하시오"
+    input_error = (
+        "error: 하나의 좌석(F40~F99, 좌석 미지정 예약의 경우 F, f)과 "
+        "예약 시작 일시(YYYY-MM-DD HH:MM), "
+        f"이용시간(1~{FREE_RESERVE_MAX})을 입력하시오"
+    )
 
     while True:
         print_seat_map(store, False)
@@ -1175,12 +1180,10 @@ def sub_reserve_free(store: Store) -> None:    #부 프롬프트 4 : 자유석 �
             print(input_error)
             continue
 
+        # 좌석 지정 예약
         if isinstance(seat, SeatNo):
             if seat.is_select:
                 print("error: 자유석 좌석 번호를 입력하시오.(F40~F99)")
-                continue
-            if not store.seat_of(seat).is_empty:
-                print("error: 이용이 불가능한 좌석입니다.")
                 continue
 
         if hours > me.remain:
@@ -1200,7 +1203,7 @@ def sub_reserve_free(store: Store) -> None:    #부 프롬프트 4 : 자유석 �
             print(f"error: 현재 일시({fmt_datetime(store.now)})보다 미래의 일시를 입력하시오.")
             continue
         if start > MAX_INPUT_DT:
-            print(f"error: 입력가능한 날짜의 상한은 {fmt_datetime(MAX_INPUT_DT)}일 입니다.")
+            print(f"error: 입력가능한 날짜의 상한은 {fmt_datetime(MAX_INPUT_DT)} 입니다.")
             continue
 
         end = start + timedelta(hours=hours)
@@ -1219,7 +1222,7 @@ def sub_reserve_free(store: Store) -> None:    #부 프롬프트 4 : 자유석 �
             print(f"{seat.store()}좌석의 예약이 완료되었습니다.")
         else:
             print(f"좌석 미지정 예약이 완료되었습니다.")
-
+        print(f"잔여 시간: {me.remain}시간")
         print(f"이용 일시: {fmt_datetime(start)} ~ {fmt_datetime(end)}")
         return
         
@@ -1363,7 +1366,7 @@ def cmd_reserve(store: Store, args: List[str]) -> None:
     if not _no_args(args):
         return
     if store.me.has_seat:
-        print("error: 이미 좌석을 사용중입니다.")
+        print("error: 이미 좌석을 이용중입니다.")
         return
     reservation = pending_of(store, store.me.phone)
     if reservation is not None:
@@ -1508,7 +1511,7 @@ def cmd_checkin(store: Store, args: List[str]) -> None:
         print(f"{kind} | {fmt_datetime(pending.start)} ~ {end_text}")
     sub_checkin_mode(store, pending)
 
-
+# 입실 방식 선택
 def sub_checkin_mode(store: Store, pending: Optional[LogRecord]) -> None:
     grace = timedelta(minutes=CHECKIN_GRACE_MINUTES)
     while True:
@@ -1528,7 +1531,7 @@ def sub_checkin_mode(store: Store, pending: Optional[LogRecord]) -> None:
         sub_checkin_walkin(store)
         return
 
-
+# 예약으로 입실
 def sub_checkin_reserved(store: Store, reservation: LogRecord) -> None:
     me = store.me
     kind = "좌석 미지정 예약" if reservation.is_unassigned else f"좌석 지정 예약 {reservation.seat_text}"
