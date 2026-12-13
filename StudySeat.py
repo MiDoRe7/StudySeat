@@ -1132,7 +1132,7 @@ def sub_select_seat(store: Store, mode: str) -> None:    #지정석 좌석 선�
             me.seat = seat.store()
             store.add_log(seat, store.now, 1, LOG_EXPIRED)
             store.save()
-            print(f"지정석 {seat.store()}의 사용 신청이 완료되었습니다.")
+            print(f"지정석 {seat.store()}의 이용 신청이 완료되었습니다.")
             sub_add_time(store)
         else:
             old = store.seat_of(me.seat_no)
